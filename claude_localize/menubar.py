@@ -19,6 +19,7 @@ SETTINGS_PATH = Path.home() / ".claude-localize" / "gui-config.json"
 
 MODE_SIMPLE = "仅主界面中文（不改 app.asar）"
 MODE_SHELL = "主界面 + 桌面壳层中文（改 app.asar）"
+MODE_ZERO = "零改包：仅原生菜单中文（不动任何 app 文件）"
 SHELL_RISK_TEXT = (
     "• 会改写 Claude.app 内的 app.asar（约 60MB），写入中文语言文件（80KB）"
     "和在线页面翻译脚本（3.2MB）。\n"
@@ -93,6 +94,9 @@ class ClaudeLocalizeMenu(rumps.App):
         self.api_item = rumps.MenuItem("2. 使用翻译 agent 获取中文更新", callback=self._api_translate)
         self.settings_item = rumps.MenuItem("  * 翻译 agent 配置…", callback=self._open_settings)
         self.restore_item = rumps.MenuItem("3. 恢复原样 / 卸载补丁", callback=self._restore)
+        # 零改包模式不属于「安装补丁」：它什么都不装，只写一个配置值，
+        # 所以放在主菜单，不混进 install_item 的二级菜单。
+        self.zero_item = rumps.MenuItem(MODE_ZERO, callback=self._zero_patch)
         self.clean_item = rumps.MenuItem("* 清理安装残留", callback=self._clean)
         self.last_item = rumps.MenuItem("上次操作：—")
 
@@ -107,6 +111,7 @@ class ClaudeLocalizeMenu(rumps.App):
             self.install_item,
             update_menu,
             self.restore_item,
+            self.zero_item,
             None,
             self.clean_item,
             None,
@@ -153,6 +158,7 @@ class ClaudeLocalizeMenu(rumps.App):
             (self.upstream_item, self._pull_upstream),
             (self.api_item, self._api_translate),
             (self.restore_item, self._restore),
+            (self.zero_item, self._zero_patch),
             (self.clean_item, self._clean),
         ]
 
@@ -261,10 +267,19 @@ class ClaudeLocalizeMenu(rumps.App):
         title = "状态：检查中…"
         shell_on = None
         patched: bool | None = None
+        zero_on = False
         try:
             inst = discover.detect()
             patched = discover.is_patched(inst)
             tail = "已汉化" if patched else "未汉化"
+            # 零改包状态查询失败不能影响主判定（否则 shell_on 算不出来，
+            # 菜单会显示成错误模式）。单独兜住。
+            try:
+                zero_on = inst.zero_patch_active()
+            except Exception:
+                zero_on = False
+            if zero_on and not patched:
+                tail = "零改包（仅原生菜单中文）"
             try:
                 from . import checks
 
@@ -330,6 +345,12 @@ class ClaudeLocalizeMenu(rumps.App):
                             base = base[len(prefix):]
                             break
                     mi.title = f"{i}. {base}"
+
+            # 零改包模式在主菜单，文案随状态变：已生效时提示怎么退出
+            self.zero_item.title = (
+                "退出零改包模式（恢复官方英文）" if zero_on and not patched
+                else MODE_ZERO
+            )
 
         self._ui(apply)
 
@@ -548,6 +569,59 @@ class ClaudeLocalizeMenu(rumps.App):
             base_title.lstrip("* "), run, finish,
             item=item, base_title=base_title, spinner=False, claimed=True,
         )
+
+    def _zero_patch(self, sender):
+        """零改包模式：只写配置，让 Claude 用它自带的官方 zh-Hans 词库。
+
+        覆盖面只有一层：Electron 原生菜单、设置窗口、权限对话框（官方 1889 条，
+        实测 1855 条中文）。主界面（聊天 UI）与 artifact 外壳仍是英文 ——
+        那两层被官方硬编码语言表挡着，不改包拿不到。
+
+        切过去之前必须先卸载补丁：asar 里我们写的 zh-CN.json 和白名单
+        会盖掉官方词库，两套中文混在一起反而更乱。
+        """
+        from . import discover, restorer
+
+        if self.busy:
+            rumps.notification("Claude 汉化", "请稍候", "已有任务进行中")
+            return
+        self._set_busy(True)
+
+        def run():
+            inst = discover.detect()
+            if inst.zero_patch_active() and not discover.is_patched(inst):
+                # 已处于零改包模式：再点一次就是退出
+                inst.disable_zero_patch()
+                return "off"
+            # 已打补丁就先还原，否则我们的中文会盖掉官方词库
+            if discover.is_patched(inst):
+                restorer.restore(launch=False)
+            inst = discover.detect()
+            inst.enable_zero_patch()
+            return "on" if inst.zero_patch_active() else "failed"
+
+        def finish(state):
+            if state == "off":
+                return ("已退出零改包模式", "Claude 回到官方英文，重启后生效")
+            if state == "failed":
+                return (
+                    "零改包模式未生效",
+                    "配置写入失败或 Claude 未重启；请手动重启 Claude",
+                )
+            return (
+                "已切到零改包模式",
+                "原生菜单/设置为官方中文（主界面仍英文）。重启 Claude 后生效",
+            )
+
+        try:
+            self._background(
+                "零改包模式", run, finish,
+                item=self.zero_item, base_title=MODE_ZERO,
+                spinner=False, claimed=True,
+            )
+        except BaseException:
+            self._set_busy(False)
+            raise
 
     def _restore(self, sender):
         from . import restorer

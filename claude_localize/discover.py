@@ -26,6 +26,13 @@ class _Absent:
 MISSING = _Missing()
 ABSENT = _Absent()
 
+# 官方原版自带的简体中文词库 locale 值。必须是这个大小写：
+# 官方按磁盘上真实存在的文件名精确匹配（resources/i18n/zh-Hans.json），
+# zh-CN / zh-hans 都不在文件名列表里，会被拒绝并回落到英文。
+OFFICIAL_ZH_LOCALE = "zh-Hans"
+# 我们的补丁写进 asar 的是 zh-CN.json，所以补丁模式下用这个值。
+PATCHED_ZH_LOCALE = "zh-CN"
+
 
 @dataclass
 class ClaudeInstall:
@@ -302,6 +309,30 @@ class ClaudeInstall:
                 cfg_path.chmod(0o600)
             except OSError:
                 pass
+
+    def zero_patch_active(self) -> bool:
+        """当前是否处于「零改包」模式（只靠官方自带 zh-Hans 词库）。
+
+        判据是配置里的 locale 正好等于 ``zh-Hans`` —— 官方按磁盘上真实
+        存在的文件名精确匹配，只有这个值会让官方加载它自带的简体中文。
+        """
+        return self.read_locale_from_config() == OFFICIAL_ZH_LOCALE
+
+    def enable_zero_patch(self) -> None:
+        """切到零改包模式：只写配置，不碰任何 app 文件。
+
+        官方启动时读 ``userData/config.json``（macOS 上是 Claude-3p），
+        locale 命中 ``resources/i18n/zh-Hans.json`` 就直接加载官方中文。
+        """
+        self.write_locale(OFFICIAL_ZH_LOCALE)
+
+    def disable_zero_patch(self) -> None:
+        """退出零改包模式。
+
+        写成 ``en-US`` 而不是 ``zh-CN``：没有补丁时官方不认识 ``zh-CN``，
+        留着它只会让官方每次启动都拒绝并回落英文，配置与实际不符。
+        """
+        self.write_locale("en-US")
 
 
 def active_config_path() -> Path | None:
