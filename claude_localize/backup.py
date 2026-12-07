@@ -484,7 +484,11 @@ def prune_old_backups(app: Path, keep: int = 1) -> list[Path]:
         try:
             shutil.rmtree(path)
         except (PermissionError, OSError) as exc:
-            print(f"警告：备份未删干净 {path}（{exc}）")
+            print(f"警告：备份未删除，已保留：{path}（{exc}）")
+            return False
+        if path.exists():
+            # rmtree 被中断或返回后仍有残留时，不能把这次清理算作成功。
+            print(f"警告：备份未删除，已保留：{path}")
             return False
         # 旁挂标记是**另一个文件**，rmtree 只删掉了 .app 本身。
         # 不一起清掉就会在 /Applications 里留下孤立的

@@ -9,11 +9,30 @@ from pathlib import Path
 from . import asar, paths
 
 
+class _Missing:
+    """哨兵：配置存在且可读，但原本没有 locale 键。"""
+
+    def __repr__(self) -> str:
+        return "<MISSING>"
+
+
+class _Absent:
+    """哨兵：配置文件原本不存在（回滚时若是我们创建的，要删掉）。"""
+
+    def __repr__(self) -> str:
+        return "<ABSENT>"
+
+
+MISSING = _Missing()
+ABSENT = _Absent()
+
+
 @dataclass
 class ClaudeInstall:
     app: Path
     version: str
     locale: str
+    config_paths: list[Path] | None = None
 
     @property
     def resources(self) -> Path:
@@ -122,9 +141,27 @@ class ClaudeInstall:
     def launch(self) -> None:
         subprocess.run(["open", "-a", str(self.app)], capture_output=True)
 
+    def locale_config_paths(self) -> list[Path]:
+        """所有现存的 Claude 配置；测试可注入临时目录，不碰真实用户配置。"""
+        if self.config_paths is not None:
+            return self.config_paths
+        app_support = Path.home() / "Library" / "Application Support"
+        targets = [
+            app_support / "Claude" / "config.json",
+            app_support / "Claude-3p" / "config.json",
+        ]
+        # 顺带覆盖任何现存的 Claude-<suffix> 目录
+        for p in app_support.glob("Claude-*/config.json"):
+            if p not in targets:
+                targets.append(p)
+        return targets
+
     def read_locale_from_config(self) -> str:
         """读取 Claude 实际使用的 locale（优先 Claude-3p，其次 Claude）。"""
-        p = active_config_path()
+        paths = self.locale_config_paths()
+        p = next((p for p in paths if "Claude-3p" in p.parts and p.exists()), None)
+        if p is None:
+            p = next((p for p in paths if p.exists()), None)
         if p is None:
             return self.locale
         try:
@@ -135,6 +172,95 @@ class ClaudeInstall:
             pass
         return self.locale
 
+    def read_locale_snapshot(self) -> dict[Path, object]:
+        """交换前保存每个配置的 locale 原值。
+
+        三种状态必须区分开，不能都用 ``None``：
+          * ``str``    — 原本就是这个值
+          * ``MISSING`` — 配置可读，但原本**没有** locale 键（回滚要删掉这个键）
+          * ``None``   — 配置读不出来（回滚必须原样保留，不能覆盖）
+
+        早期用 ``None`` 表示后两种，导致「原本没有 locale」的配置在安装失败后
+        永远留着 ``locale: zh-CN``，app 是英文而配置要求中文。
+        """
+        snapshot: dict[Path, object] = {}
+        for path in self.locale_config_paths():
+            if not path.parent.exists():
+                continue
+            if not path.exists():
+                snapshot[path] = ABSENT
+                continue
+            try:
+                cfg = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                snapshot[path] = None      # 读不出来：回滚时不碰
+                continue
+            if not isinstance(cfg, dict):
+                snapshot[path] = None
+                continue
+            snapshot[path] = (
+                str(cfg["locale"]) if cfg.get("locale") is not None else MISSING
+            )
+        return snapshot
+
+    def restore_locale_snapshot(
+        self, snapshot: dict[Path, object], *, written: str | None = None
+    ) -> None:
+        """只回滚本次成功改过的配置；读不出来的原文件一律不碰。
+
+        ``written`` 是我们这次写进去的值。回滚只在该配置仍是这个值时才动手：
+        如果期间用户（或 Claude 自己）把它改成了别的，回滚就是覆盖别人的修改，
+        比留下不一致更糟。
+        """
+        for path, old_value in snapshot.items():
+            if old_value is None:
+                continue      # 原值未知：宁可不一致，也不能写坏用户的配置
+            try:
+                if old_value is ABSENT:
+                    # 文件原本不存在。write_locale 可能在目录已存在时创建了它，
+                    # 里面只有我们写的 locale —— 那就删回去，不凭空留配置。
+                    if not path.exists():
+                        continue
+                    try:
+                        cfg = json.loads(path.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    if isinstance(cfg, dict) and set(cfg) == {"locale"} \
+                            and cfg.get("locale") == written:
+                        path.unlink()
+                    continue
+                if not path.exists():
+                    continue
+                try:
+                    cfg = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(cfg, dict):
+                    continue
+                current = cfg.get("locale")
+                if old_value is MISSING:
+                    if "locale" not in cfg:
+                        continue
+                elif current == old_value:
+                    continue
+                if written is not None and current != written:
+                    print(
+                        f"提示：{path} 的 locale 已被改成 {current!r}，"
+                        f"不覆盖（安装前为 {old_value!r}）"
+                    )
+                    continue
+                if old_value is MISSING:
+                    cfg.pop("locale", None)
+                else:
+                    cfg["locale"] = old_value
+                path.write_text(
+                    json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                path.chmod(0o600)
+            except (OSError, ValueError) as exc:
+                print(f"警告：未能恢复原 locale {old_value}：{path}（{exc}）")
+
     def write_locale(self, locale: str) -> None:
         """把 locale 写进所有 Claude 用户配置目录。
 
@@ -142,28 +268,29 @@ class ClaudeInstall:
         实际读哪个取决于启动参数 --user-data-dir。
         只写其中一个会导致首次启动语言不对，必须全部覆盖。
         """
-        app_support = Path.home() / "Library" / "Application Support"
-        targets = [
-            app_support / "Claude" / "config.json",
-            app_support / "Claude-3p" / "config.json",
-        ]
-        # 顺带覆盖任何现存的 Claude-<suffix> 目录
-        for p in app_support.glob("Claude-*/config.json"):
-            if p not in targets:
-                targets.append(p)
+        targets = self.locale_config_paths()
 
         for cfg_path in targets:
             # 目录不存在就跳过，不主动创建（避免凭空造出配置目录）
             if not cfg_path.parent.exists():
                 continue
-            cfg = {}
+            cfg: dict = {}
             if cfg_path.exists():
                 try:
-                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                    if not isinstance(cfg, dict):
-                        cfg = {}
-                except Exception:
-                    cfg = {}
+                    loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    # 解析失败时**绝不能**用空字典重写：那会把用户原有的全部
+                    # 设置（主题、快捷键、窗口状态…）抹掉，而且不可恢复。
+                    # 宁可这一份配置不写，Claude 保持英文，也不能毁数据。
+                    print(
+                        f"警告：{cfg_path} 无法解析，已跳过写入 locale（{exc}）。\n"
+                        f"  请手动检查该文件；工具不会覆盖无法读取的配置。"
+                    )
+                    continue
+                if not isinstance(loaded, dict):
+                    print(f"警告：{cfg_path} 顶层不是 JSON 对象，已跳过写入 locale。")
+                    continue
+                cfg = loaded
             if cfg.get("locale") == locale:
                 continue
             cfg["locale"] = locale
@@ -191,15 +318,33 @@ def active_config_path() -> Path | None:
     return None
 
 
-def detect(app: Path | None = None) -> ClaudeInstall:
+def detect(app: Path | None = None, *, allow_missing: bool = False) -> ClaudeInstall:
+    """定位 Claude 安装。
+
+    ``allow_missing=True`` 用于还原路径：app 可能在替换中途被杀或被手工移走，
+    此时仍要能定位到 ``/Applications`` 下那份官方备份。版本与 locale 读不到
+    就退回占位值，由调用方（restorer）自己判断能不能用备份恢复。
+    """
     app = app or paths.APP_PATH
     if not app.exists():
-        raise SystemExit(f"找不到 Claude.app：{app}")
+        if not allow_missing:
+            raise SystemExit(f"找不到 Claude.app：{app}")
+        return ClaudeInstall(app=app, version="0", locale="en-US")
 
     plist = app / "Contents" / "Info.plist"
-    version = subprocess.check_output(
-        ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", str(plist)]
-    ).decode("utf-8", "replace").strip()
+    version = "0"
+    if plist.is_file():
+        try:
+            version = subprocess.check_output(
+                ["/usr/libexec/PlistBuddy", "-c",
+                 "Print :CFBundleShortVersionString", str(plist)]
+            ).decode("utf-8", "replace").strip()
+        except (OSError, subprocess.SubprocessError):
+            # 替换中途被杀会留下缺 Info.plist 的半截 app；PlistBuddy 失败
+            # 会抛 CalledProcessError，不能让还原路径直接崩在 traceback 上。
+            if not allow_missing:
+                raise SystemExit(f"读取版本失败（{plist} 不完整）")
+            version = "0"
 
     cfg_path = active_config_path()
     locale = "en-US"

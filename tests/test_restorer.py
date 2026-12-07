@@ -135,5 +135,77 @@ class RestoreTests(unittest.TestCase):
         self.inst.write_locale.assert_not_called()
 
 
+class AppMissingTests(unittest.TestCase):
+    """Claude.app 不存在时仍要能从官方备份恢复。
+
+    替换中途被杀、手工把 app 移走都会走到这里。旧实现第一步
+    ``discover.detect()`` 就 SystemExit，等于「明明有备份却没工具可用」。
+    """
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.base = Path(self._td.name)
+        self.app = self.base / "Claude.app"      # 故意不创建
+        self.addCleanup(self._td.cleanup)
+
+    def _missing_inst(self):
+        return discover.ClaudeInstall(self.app, "0", "en-US")
+
+    def test_detect_allow_missing_returns_placeholder(self):
+        inst = discover.detect(self.app, allow_missing=True)
+        self.assertEqual(inst.app, self.app)
+        self.assertEqual(inst.version, "0")
+
+    def test_detect_still_refuses_when_not_allowed(self):
+        with self.assertRaises(SystemExit):
+            discover.detect(self.app)
+
+    def test_restore_refuses_without_usable_backup(self):
+        """没有合格备份时必须明确报错，不能凭空造一个 Claude。"""
+        with mock.patch.object(discover, "detect", return_value=self._missing_inst()), \
+                mock.patch.object(backup, "best_backup", return_value=None), \
+                mock.patch.object(discover, "is_patched", return_value=False):
+            with self.assertRaises(SystemExit) as cm:
+                restorer.restore()
+        self.assertIn("不存在", str(cm.exception))
+        self.assertFalse(self.app.exists())
+
+    def test_restore_recovers_app_from_pristine_backup(self):
+        b = self.base / "Claude.backup-before-zh-test.app"
+        b.mkdir()
+        (b / "Contents" / "Resources").mkdir(parents=True)
+        (b / "Contents" / "Frameworks").mkdir()
+        (b / "Contents" / "Info.plist").write_text("<plist/>", encoding="utf-8")
+        (b / "Contents" / "Resources" / "app.asar").write_bytes(b"")
+        backup.mark_pristine(b)
+
+        inst = self._missing_inst()
+        inst.write_locale = mock.Mock()
+        inst.launch = mock.Mock()
+        inst.is_running = mock.Mock(return_value=False)
+
+        swapped = {}
+
+        def fake_swap(app, source, fallback):
+            swapped["app"] = app
+            swapped["fallback"] = fallback
+            app.mkdir()
+
+        with mock.patch.object(discover, "detect", return_value=inst), \
+                mock.patch.object(discover, "is_patched", return_value=False), \
+                mock.patch.object(backup, "best_backup", return_value=b), \
+                mock.patch.object(backup, "is_pristine", return_value=True), \
+                mock.patch.object(integrity, "verify_app", return_value=[]), \
+                mock.patch.object(signer, "team_identifier", return_value="Q6L2SF6YDW"), \
+                mock.patch.object(signer, "verify", return_value=(True, "")), \
+                mock.patch.object(backup, "swap_in", side_effect=fake_swap):
+            self.assertEqual(restorer.restore(), "restored")
+
+        self.assertEqual(swapped["app"], self.app)
+        self.assertEqual(swapped["fallback"], b)
+        self.assertTrue(b.exists(), "恢复后原备份必须保留")
+        inst.write_locale.assert_called_once_with("en-US")
+
+
 if __name__ == "__main__":
     unittest.main()

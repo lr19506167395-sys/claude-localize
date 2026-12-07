@@ -136,6 +136,27 @@ INTEGRITY_DIGEST_SENTINEL = b"AGbevlPCksUGKNL8TSn7wGmJEuJsXb2A"
 ELECTRON_FRAMEWORK_REL = Path(
     "Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework"
 )
+DIGEST_SLOT_SIZE = 34  # used(1) + version(1) + SHA256(32)
+
+
+def _digest_slots(data: bytes) -> list[int]:
+    """返回所有完整摘要槽的 used 字节偏移。"""
+    offsets: list[int] = []
+    start = 0
+    while True:
+        index = data.find(INTEGRITY_DIGEST_SENTINEL, start)
+        if index < 0:
+            break
+        slot = index + len(INTEGRITY_DIGEST_SENTINEL)
+        if slot + DIGEST_SLOT_SIZE <= len(data):
+            offsets.append(slot)
+        start = index + 1
+    return offsets
+
+
+def _enabled_digest_slot(data: bytes, slot: int) -> bool:
+    # 目前只认识 Electron 的 used=1, version=1 布局；其余一律 fail closed。
+    return data[slot] == 1 and data[slot + 1] == 1
 
 
 def compute_dictionary_digest(integrity: dict) -> str:
@@ -172,26 +193,29 @@ def sync_digest_slot(app: Path, integrity: dict | None = None) -> int:
     if not framework.is_file():
         return 0
 
-    data = bytearray(framework.read_bytes())
-    digest = bytes.fromhex(compute_dictionary_digest(integrity))
-    updated = 0
-    start = 0
-    while True:
-        index = data.find(INTEGRITY_DIGEST_SENTINEL, start)
-        if index < 0:
-            break
-        slot = index + len(INTEGRITY_DIGEST_SENTINEL)
-        if slot + 34 > len(data):
-            break
-        # used=0 表示打包时未启用字典摘要，保持原样（fail-open）
-        if data[slot] == 1:
-            data[slot + 1] = 1
-            data[slot + 2 : slot + 34] = digest
-            updated += 1
-        start = index + 1
+    data = framework.read_bytes()
+    slots = _digest_slots(data)
+    if not any(_enabled_digest_slot(data, slot) for slot in slots):
+        return 0
 
-    if updated:
-        framework.write_bytes(data)
+    # 先扫描完整个 Framework，再一次性写入；未知版本绝不能半途中止，
+    # 留下部分已更新的二进制。
+    for slot in slots:
+        if data[slot] == 1 and data[slot + 1] != 1:
+            raise SystemExit(
+                "Electron Framework 含未知版本的完整性摘要槽，已中止（未修改 Framework）"
+            )
+
+    patched = bytearray(data)
+    digest = bytes.fromhex(compute_dictionary_digest(integrity))
+    # 只支持已知的 used=1, version=1；未知版本由调用前 probe_layout 拒绝。
+    updated = 0
+    for slot in slots:
+        if _enabled_digest_slot(patched, slot):
+            patched[slot + 2 : slot + DIGEST_SLOT_SIZE] = digest
+            updated += 1
+    framework.write_bytes(patched)
+    # 返回真正写过的槽数；used=0 的槽原样保留，不能算进「已同步」。
     return updated
 
 
@@ -211,21 +235,15 @@ def verify_digest_slot(app: Path, integrity: dict | None = None) -> tuple[bool, 
 
     expected = compute_dictionary_digest(integrity)
     data = framework.read_bytes()
-    start = 0
     checked = 0
-    while True:
-        index = data.find(INTEGRITY_DIGEST_SENTINEL, start)
-        if index < 0:
-            break
-        slot = index + len(INTEGRITY_DIGEST_SENTINEL)
-        if slot + 34 > len(data):
-            break
-        if data[slot] == 1:
-            actual = data[slot + 2 : slot + 34].hex()
+    for slot in _digest_slots(data):
+        if data[slot] == 1 and data[slot + 1] != 1:
+            return False, "Framework 含未知版本的完整性摘要槽（仅支持 used=1, version=1）"
+        if _enabled_digest_slot(data, slot):
+            actual = data[slot + 2 : slot + DIGEST_SLOT_SIZE].hex()
             if actual != expected:
                 return False, f"Framework 摘要槽不匹配（{actual[:12]}… ≠ {expected[:12]}…）"
             checked += 1
-        start = index + 1
     if not checked:
         return False, "Framework 里没有可用的已启用摘要槽"
     return True, f"已校验 {checked} 个槽"
@@ -275,28 +293,24 @@ def probe_layout(app: Path) -> list[str]:
         problems.append(f"找不到 Electron Framework，无法同步摘要槽：{ELECTRON_FRAMEWORK_REL}")
     else:
         data = framework.read_bytes()
-        start = 0
-        used = 0
-        found = 0
-        while True:
-            index = data.find(INTEGRITY_DIGEST_SENTINEL, start)
-            if index < 0:
-                break
-            found += 1
-            slot = index + len(INTEGRITY_DIGEST_SENTINEL)
-            if slot + 34 <= len(data) and data[slot] == 1:
-                used += 1
-            start = index + 1
-        if not found:
+        slots = _digest_slots(data)
+        if not slots:
             problems.append(
                 "Electron Framework 里找不到完整性摘要 sentinel（Electron 版本可能变了），"
                 "摘要槽无法同步"
             )
-        elif not used:
-            problems.append(
-                "Electron Framework 里的摘要槽全部未启用（used=0），"
-                "但 plist 声明了 asar 校验和，改 asar 会让 Claude 无法启动"
-            )
+        else:
+            unknown = any(data[slot] == 1 and data[slot + 1] != 1 for slot in slots)
+            used = sum(_enabled_digest_slot(data, slot) for slot in slots)
+            if unknown:
+                problems.append(
+                    "Electron Framework 含未知版本的完整性摘要槽（仅支持 used=1, version=1）"
+                )
+            if not used:
+                problems.append(
+                    "Electron Framework 里的摘要槽全部未启用（used=0），"
+                    "但 plist 声明了 asar 校验和，改 asar 会让 Claude 无法启动"
+                )
     return problems
 
 

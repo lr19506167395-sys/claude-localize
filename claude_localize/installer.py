@@ -64,19 +64,10 @@ def _load_pack(name: str) -> dict[str, str]:
 
 
 def _official_desktop(app: Path, work: Path | None = None) -> dict[str, str]:
-    """官方 zh-Hans 桌面层（若存在）。
+    """共享官方桌面层读取函数，避免与状态检测分叉。"""
+    from . import checks
 
-    3.x 在 Resources/zh-Hans.json；4.29 在 app.asar 内部
-    （app_work/resources/i18n/zh-Hans.json），必须去解包目录找。
-    """
-    candidates = []
-    if work is not None:
-        candidates.append(work / "resources" / "i18n" / "zh-Hans.json")
-    candidates.append(paths.resources_of(app) / "zh-Hans.json")
-    for p in candidates:
-        if p.exists():
-            return jsonutil.load_dict(p)
-    return {}
+    return checks.official_desktop(discover.detect(app), work)
 
 
 def _custom_file() -> Path:
@@ -492,20 +483,30 @@ def install(
 
         # 先写 locale，再替换 app（javaht 的顺序）。
         # 反过来的话，Claude 启动时可能读到旧 locale 并写回 en-US。
+        # 保存每份配置的旧值；交换失败时只恢复实际写过的配置，不能一律写 en-US。
         print("写入语言设置…")
+        old_locales = inst.read_locale_snapshot()
         inst.write_locale(lang)
 
         tick(93, "备份并替换")
         print("备份并替换…")
         # 只有「当前这份还是官方原版」时，备份才值得标记
         pristine = backup.is_officially_signed(inst.app) and not discover.is_patched(inst)
-        report.backup_path = backup.create_backup(inst.app, pristine=pristine)
+        try:
+            report.backup_path = backup.create_backup(inst.app, pristine=pristine)
+        except BaseException:
+            # 目标已存在或 rename 失败：locale 已写过，必须回滚。
+            inst.restore_locale_snapshot(old_locales, written=lang)
+            raise
         if not backup.is_complete_backup(report.backup_path):
-            # 备份不完整就别替换，否则用户没有可回退的副本
+            # locale 已经写过了，这里中止同样要回滚，否则会留下
+            # 「配置要求中文、app 却是旧版」的不一致状态。
+            inst.restore_locale_snapshot(old_locales, written=lang)
             raise SystemExit(f"备份不完整，已中止安装：{report.backup_path}")
         try:
             backup.swap_in(inst.app, tmp, report.backup_path)
         except BaseException as exc:
+            inst.restore_locale_snapshot(old_locales, written=lang)
             # swap_in 会先把旧版本放回原位；这里只做最后提示。
             # 不能把备份 rename 成 Claude.app——那会让备份位置凭空消失，
             # 用户下次安装失败就再没有可回退的副本了。

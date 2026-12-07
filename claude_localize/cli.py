@@ -45,6 +45,11 @@ def main(argv: list[str] | None = None) -> int:
     p_pull.add_argument("--ref", default="main")
     p_pull.add_argument("--local", type=Path, help="本地 javaht 目录")
 
+    p_preview = sub.add_parser(
+        "preview-upstream", help="只读预览上游更新（不写入、不安装）"
+    )
+    p_preview.add_argument("--ref", default="main")
+
     p_lock = sub.add_parser("lock", help="锁定某条译文的翻译")
     p_lock.add_argument("key")
     p_lock.add_argument("value")
@@ -115,6 +120,33 @@ def main(argv: list[str] | None = None) -> int:
             print("有新版本可用，运行 claude-localize pull-upstream 更新")
         else:
             print("已是最新")
+        return 0
+
+    if args.cmd == "preview-upstream":
+        from . import upstream
+
+        result = upstream.preview(ref=args.ref)
+        print(f"上游版本 : {result['remote_release']}")
+        print(f"本地版本 : {result['local_release'] or '未记录'}")
+        print(f"对比目录 : {result['compared_against']}")
+        print(f"来源     : {result['source']}")
+        print()
+        print(f"{'文件':22} {'上游':>7} {'本地':>7} {'新增':>6} {'删除':>6} {'改动':>6}  内容是否相同")
+        same_all = True
+        for name, f in result["files"].items():
+            identical = f.get("remote_sha256") == f.get("local_sha256")
+            same_all = same_all and identical
+            print(
+                f"{name:22} {f.get('remote', 0):>7} {f.get('local', 0):>7} "
+                f"{f.get('added', 0):>6} {f.get('removed', 0):>6} "
+                f"{f.get('changed', 0):>6}  {'相同' if identical else '不同'}"
+            )
+        print()
+        if same_all:
+            print("上游与本地内容逐字节相同：没有可应用的新译文，重装无意义。")
+        else:
+            print("有内容差异。确认要应用时再运行 claude-localize pull-upstream，")
+            print("拉取后必须重新 install 才会生效（预览本身不改任何文件）。")
         return 0
 
     if args.cmd == "pull-upstream":

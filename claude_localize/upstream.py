@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import shutil
 import tempfile
 import urllib.request
@@ -127,7 +128,9 @@ def _validate_binary(name: str, raw: bytes) -> None:
             raise SystemExit(f"{name} 条目过少，拒绝写入")
 
 
-def pull_via_jsdelivr(ref: str = "main", verbose: bool = True) -> dict[str, int]:
+def pull_via_jsdelivr(
+    ref: str = "main", verbose: bool = True, write: bool = True
+) -> dict[str, Any]:
     """从 jsDelivr CDN 拉取。"""
     log = print if verbose else (lambda *a, **k: None)
     downloaded: dict[str, Any] = {}
@@ -142,7 +145,7 @@ def pull_via_jsdelivr(ref: str = "main", verbose: bool = True) -> dict[str, int]
         raw = _fetch(JSDELIVR.format(repo=REPO, ref=ref) + remote_path, 60)
         _validate_binary(local_name, raw)
         binaries[local_name] = raw
-    return _write(downloaded, binaries, log, ref=ref)
+    return _write(downloaded, binaries, log, ref=ref, write=write)
 
 
 def pull_via_zip(branch: str = "main", verbose: bool = True) -> dict[str, int]:
@@ -199,18 +202,97 @@ def pull_from_local(source: Path, verbose: bool = True) -> dict[str, int]:
     return _write(downloaded, binaries, log)
 
 
+def _diff_pack(name: str, remote: Any, local: Any) -> dict[str, int]:
+    """比较单份词表；不改动任何文件。"""
+    if isinstance(remote, list) or isinstance(local, list):
+        return {
+            "remote": len(remote) if isinstance(remote, list) else 0,
+            "local": len(local) if isinstance(local, list) else 0,
+            "changed": 1 if remote != local else 0,
+        }
+    r = remote if isinstance(remote, dict) else {}
+    l = local if isinstance(local, dict) else {}
+    return {
+        "remote": len(r),
+        "local": len(l),
+        "added": len(set(r) - set(l)),
+        "removed": len(set(l) - set(r)),
+        "changed": sum(1 for k in set(r) & set(l) if r[k] != l[k]),
+    }
+
+
+def preview(ref: str = "main") -> dict[str, Any]:
+    """只读预览上游更新：不写用户目录、不建备份、不碰 app 包。
+
+    预览的意义是让人先看清「到底变了什么」，再决定要不要拉取。
+    曾经出现过上游只改版本号、内容逐字节相同的情况，照着版本号重装
+    毫无意义；也出现过 CDN 缓存导致拉到旧内容的情况，所以这里同时
+    记录每个文件的内容哈希，方便和拉取结果对照。
+    """
+    current = _pack_dir()
+    files: dict[str, Any] = {}
+    for local_name, remote_path in PACK_FILES.items():
+        url = JSDELIVR.format(repo=REPO, ref=ref) + remote_path
+        raw = _fetch(url, 90)
+        data = json.loads(raw)
+        _validate(local_name, data)
+        p = current / local_name
+        local = jsonutil.load_json(p) if p.exists() else {}
+        files[local_name] = {
+            **_diff_pack(local_name, data, local),
+            "remote_sha256": hashlib.sha256(raw).hexdigest()[:16],
+            "local_sha256": (
+                hashlib.sha256(p.read_bytes()).hexdigest()[:16] if p.exists() else None
+            ),
+        }
+    for local_name, remote_path in BINARY_FILES.items():
+        url = JSDELIVR.format(repo=REPO, ref=ref) + remote_path
+        raw = _fetch(url, 60)
+        _validate_binary(local_name, raw)
+        p = current / local_name
+        files[local_name] = {
+            "remote": raw.decode("utf-16-le", "ignore").count("="),
+            "local": (
+                p.read_bytes().decode("utf-16-le", "ignore").count("=")
+                if p.exists() else 0
+            ),
+            "remote_sha256": hashlib.sha256(raw).hexdigest()[:16],
+            "local_sha256": (
+                hashlib.sha256(p.read_bytes()).hexdigest()[:16] if p.exists() else None
+            ),
+        }
+
+    try:
+        remote_version = json.loads(
+            _fetch(JSDELIVR.format(repo=REPO, ref=ref) + VERSION_FILE, timeout=20)
+        ).get("release")
+    except Exception as exc:
+        # 版本号读不到必须说清楚，不能让人以为预览到的就是最新版。
+        remote_version = f"读取失败（{exc}）"
+
+    return {
+        "ref": ref,
+        "source": JSDELIVR.format(repo=REPO, ref=ref),
+        "remote_release": remote_version,
+        "local_release": local_version(),
+        "compared_against": str(current),
+        "files": files,
+    }
+
+
 def _write(
-    downloaded: dict[str, Any], binaries: dict[str, bytes], log, ref: str | None = None
-) -> dict[str, int]:
-    # 写入永远落用户目录：写进 app 包内部会破坏代码签名，
-    # 写进源码仓库会在下次 build 时被覆盖。
+    downloaded: dict[str, Any], binaries: dict[str, bytes], log,
+    ref: str | None = None, write: bool = True,
+) -> dict[str, Any]:
+    # 预览拉取仍可能进入此函数；绝不创建用户目录或备份旧词表。
     out_dir = paths.pack_write_dir()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if write:
+        out_dir.mkdir(parents=True, exist_ok=True)
 
     # 备份旧词表（读的是当前生效那份，可能是随包副本）
     backup_dir = paths.USER_DIR / "sources-backup"
     old_dir = _pack_dir()
-    if old_dir.is_dir() and any(old_dir.glob("*.json")):
+    if write and old_dir.is_dir() and any(old_dir.glob("*.json")):
         backup_dir.mkdir(parents=True, exist_ok=True)
         for f in old_dir.glob("*.json"):
             shutil.copy2(f, backup_dir / f.name)
@@ -218,7 +300,7 @@ def _write(
 
     # 从随包副本首次拉取时，把其余文件也复制过来，
     # 否则用户目录里只有被拉取的几个 json，Localizable.strings 之类会缺。
-    if old_dir != out_dir and old_dir.is_dir():
+    if write and old_dir != out_dir and old_dir.is_dir():
         for f in old_dir.iterdir():
             target = out_dir / f.name
             if f.is_file() and not target.exists():
@@ -226,24 +308,27 @@ def _write(
 
     counts: dict[str, int] = {}
     for name, data in downloaded.items():
-        jsonutil.save_json(out_dir / name, data)
+        if write:
+            jsonutil.save_json(out_dir / name, data)
         counts[name] = len(data)
     for name, raw in binaries.items():
-        (out_dir / name).write_bytes(raw)
+        if write:
+            (out_dir / name).write_bytes(raw)
         counts[name] = raw.decode("utf-16-le", "ignore").count("=")
 
     # 记录版本号
-    if ref:
+    if ref and write:
         try:
             remote = json.loads(_fetch(
                 JSDELIVR.format(repo=REPO, ref=ref) + VERSION_FILE, timeout=20
             ))
             jsonutil.save_json(out_dir / VERSION_LOCAL_FILE, remote)
-        except Exception:
-            pass
+        except Exception as exc:
+            # 静默失败会让 status 继续显示旧版本号，误导人以为拉到了新版。
+            log(f"  警告：未能记录上游版本号（{exc}）")
     # 清理旧版 dotfile，避免两处版本号互相矛盾
     legacy = out_dir / LEGACY_VERSION_FILE
-    if legacy.exists():
+    if write and legacy.exists():
         try:
             legacy.unlink()
         except OSError:

@@ -57,15 +57,20 @@ def restore(
 ) -> str:
     """返回 "already"（本来就是原版）/ "dry-run" / "restored"。"""
     log = print if verbose else (lambda *a, **k: None)
-    inst = discover.detect()
+    inst = discover.detect(allow_missing=True)
     b = backup.best_backup(inst.app)
     patched = discover.is_patched(inst)
 
     if b is None and not patched:
-        log("当前 Claude 是官方原版：既没有补丁，也没有备份，无需还原。")
-        if launch:
-            inst.launch()
-        return "already"
+        if inst.app.exists():
+            log("当前 Claude 是官方原版：既没有补丁，也没有备份，无需还原。")
+            if launch:
+                inst.launch()
+            return "already"
+        raise SystemExit(
+            "Claude.app 不存在，且没有完整、官方签名的原版备份可供恢复。\n"
+            "请重新安装官方 Claude。"
+        )
 
     cur_ver = backup.bundle_version(inst.app)
     if b is not None:
@@ -86,6 +91,11 @@ def restore(
             if launch:
                 inst.launch()
             return "already"
+        if not inst.app.exists():
+            raise SystemExit(
+                "Claude.app 不存在，且没有完整、官方签名的原版备份可供恢复。\n"
+                "请重新安装官方 Claude。"
+            )
         raise SystemExit(
             "没有同版本的可用备份，拒绝直接修改当前 Claude。\n"
             "请重新安装官方 Claude；它同时会移除本工具及历史补丁。"

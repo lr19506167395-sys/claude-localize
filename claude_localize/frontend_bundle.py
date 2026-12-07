@@ -34,13 +34,16 @@ def _is_unsafe(relative: str) -> bool:
     return any(p in ("", ".", "..") or "\\" in p for p in relative.split("/"))
 
 
-def extract(asar_path: Path, destination: Path) -> set[str]:
-    """把 asar 解包到 destination，返回 unpacked 条目集合。"""
+def extract(asar_path: Path, destination: Path) -> "ExtractedAsar":
+    """把 asar 解包到 destination，返回 unpacked 集合及 executable 元数据。
+
+    返回值可直接与 set 比较、传入 :func:`build`；旧调用方仍可用
+    ``result.unpacked`` 或 ``set(result)`` 取得 unpacked 路径。
+    """
     data = asar_path.read_bytes()
     header_size, _hstr, header = asar.read_header(data)
-    data_start = 8 + header_size
     unpacked_root = Path(str(asar_path) + ".unpacked")
-    unpacked: set[str] = set()
+    metadata = ExtractedAsar()
 
     destination.mkdir(parents=True, exist_ok=True)
     root = destination.resolve()
@@ -61,13 +64,48 @@ def extract(asar_path: Path, destination: Path) -> set[str]:
             if not src.is_file():
                 raise SystemExit(f"asar unpacked 文件缺失：{relative}")
             shutil.copy2(src, target)
-            unpacked.add(relative)
-            continue
+            metadata.unpacked.add(relative)
+        else:
+            target.write_bytes(asar.read_file(data, header_size, entry))
 
-        body = asar.read_file(data, header_size, entry)
-        target.write_bytes(body)
+        # 只认 asar 头里的 executable 字段，绝不用磁盘权限反推。
+        # 官方包里有 unpacked 条目磁盘是 0755 但头里 executable=false
+        # （node-pty/spawn-helper、github-mcp-server 等 5 个），
+        # 拿权限推断会把它们误标成可执行，改变原包语义。
+        if entry.get("executable"):
+            metadata.executable.add(relative)
+            target.chmod(target.stat().st_mode | 0o100)
 
-    return unpacked
+    return metadata
+
+
+class ExtractedAsar:
+    """extract 的轻量元数据；像 unpacked 路径集合一样可迭代。"""
+
+    def __init__(self):
+        self.unpacked: set[str] = set()
+        self.executable: set[str] = set()
+
+    def __iter__(self):
+        return iter(self.unpacked)
+
+    def __len__(self):
+        return len(self.unpacked)
+
+    def __contains__(self, item: str) -> bool:
+        return item in self.unpacked
+
+    def __eq__(self, other: object) -> bool:
+        # 必须连 executable 一起比：只比 unpacked 会让「标记丢了」的往返断言
+        # 静默通过（executable 不同时 a == b 仍为 True）。
+        if isinstance(other, ExtractedAsar):
+            return self.unpacked == other.unpacked and self.executable == other.executable
+        if isinstance(other, (set, frozenset)):
+            return self.unpacked == other and not self.executable
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return repr(self.unpacked)
 
 
 def _content_digest(body: bytes) -> str:
@@ -77,8 +115,21 @@ def _content_digest(body: bytes) -> str:
 
 
 def build(source_dir: Path, destination: Path, unpacked: set[str] | None = None) -> None:
-    """把 source_dir 重新打包成 Electron 兼容的 asar。"""
-    unpacked = unpacked or set()
+    """把 source_dir 重新打包成 Electron 兼容的 asar。
+
+    ``unpacked`` 也可传入 :meth:`extract` 返回的 ``ExtractedAsar``，
+    从而保留原包中条目的 ``executable`` 标记；目录里的执行位同时被保留。
+    """
+    # 不能用 `unpacked or set()`：没有 unpacked 条目的 ExtractedAsar 是假值，
+    # 整个对象会被丢掉，连同它记录的 executable 标记一起丢。
+    if unpacked is None:
+        unpacked, executable = set(), set()
+    elif isinstance(unpacked, ExtractedAsar):
+        executable = set(unpacked.executable)
+        unpacked = set(unpacked.unpacked)
+    else:
+        executable = set()
+        unpacked = set(unpacked)
     file_entries: list[tuple[Path, str, dict[str, Any]]] = []
 
     def walk(directory: Path, node: dict[str, Any]) -> None:
@@ -92,6 +143,10 @@ def build(source_dir: Path, destination: Path, unpacked: set[str] | None = None)
             elif item.is_file():
                 rel = str(item.relative_to(source_dir)).replace(os.sep, "/")
                 entry: dict[str, Any] = {"size": item.stat().st_size}
+                # 只按 extract 记录的原标记恢复，不看目录里的执行位：
+                # unpacked 文件 copy2 会带上 0755，但那不代表 asar 语义上可执行。
+                if rel in executable:
+                    entry["executable"] = True
                 node["files"][item.name] = entry
                 file_entries.append((item, rel, entry))
             else:

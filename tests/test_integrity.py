@@ -58,9 +58,12 @@ class ProbeLayoutTests(unittest.TestCase):
     def tearDown(self):
         self._td.cleanup()
 
-    def _write_slot(self, used: int) -> None:
+    def _write_slot(self, used: int, version: int = 1) -> None:
+        # 真实 Claude 18.x 与官方备份实测都是 used=1, version=1；
+        # 旧夹具写 version=0，那是本工具从未支持过的布局。
         self.framework.write_bytes(
-            integrity.INTEGRITY_DIGEST_SENTINEL + bytes([used, 0]) + b"\x00" * 32
+            integrity.INTEGRITY_DIGEST_SENTINEL
+            + bytes([used, version]) + b"\x00" * 32
         )
 
     def test_ok_when_structure_matches(self):

@@ -54,16 +54,31 @@ def _run(cmd: list[str]) -> _Result:
     return _Result(procutil.run(cmd))
 
 
-def load_entitlements(path: Path) -> dict | None:
-    """读取目标原有的 entitlements。"""
+def load_entitlements(path: Path, *, strict: bool = False) -> dict | None:
+    """读取原有 entitlements。
+
+    未签名目标或合法的空 entitlements 都没有输出，返回 ``None``。
+    一旦 codesign 输出了权限 plist，解析失败就不能当成「没有权限」，
+    否则重签会静默丢掉摄像头、麦克风等权限。
+
+    ``strict=True``（重签路径）解析失败直接 ``SystemExit`` 中止安装。
+    ``strict=False``（只读校验路径，如 ``has_library_validation_disabled``）
+    返回 ``None``，让 status/verify 退化成「查不到」而不是硬退出。
+    """
     result = _run(["codesign", "-d", "--entitlements", ":-", str(path)])
     blob = result.stdout.strip()
-    if not blob or "<?xml" not in blob and "<plist" not in blob:
+    if not blob:
         return None
     try:
         data = plistlib.loads(blob.encode("utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception:
+        if not isinstance(data, dict):
+            raise ValueError("entitlements 顶层不是字典")
+        return data
+    except Exception as exc:
+        if strict:
+            raise SystemExit(
+                f"无法解析原有 entitlements，已中止重签名：{path}（{exc}）"
+            ) from exc
         return None
 
 
@@ -119,7 +134,7 @@ def _sign_one(
     *,
     designated: str | None = None,
 ) -> bool:
-    ents = load_entitlements(path) or {}
+    ents = load_entitlements(path, strict=True) or {}
     if ents:
         for k in DROP_KEYS:
             ents.pop(k, None)
@@ -150,12 +165,13 @@ def _resign_into(app: Path, ent_dir: Path) -> dict[str, int]:
     files, bundles = signable_files(app)
     stats = {"signed": 0, "failed": 0}
 
-    # 先签最深的文件
+    # 先签最深的文件；任一目标失败就中止，不能只统计后继续换入坏包。
     for p in sorted(files, key=lambda x: len(x.parts), reverse=True):
         if _sign_one(p, ent_dir):
             stats["signed"] += 1
         else:
             stats["failed"] += 1
+            raise SystemExit(f"重签名失败，已中止：{p}")
 
     # 再签内层 bundle，由深到浅
     for p in sorted(bundles, key=lambda x: len(x.parts), reverse=True):
@@ -163,6 +179,7 @@ def _resign_into(app: Path, ent_dir: Path) -> dict[str, int]:
             stats["signed"] += 1
         else:
             stats["failed"] += 1
+            raise SystemExit(f"重签名失败，已中止：{p}")
 
     # 最后签外层 app，写 identifier 级 requirement 保证自动更新可用
     bid = bundle_identifier(app)

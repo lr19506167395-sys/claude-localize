@@ -81,6 +81,25 @@ def shell_state(inst: discover.ClaudeInstall) -> dict:
     return state
 
 
+def official_desktop(
+    inst: discover.ClaudeInstall, work: Path | None = None
+) -> dict[str, str]:
+    """只读官方 zh-Hans；绝不读取安装后生成的 zh-CN。"""
+    if work is not None:
+        p = work / "resources" / "i18n" / "zh-Hans.json"
+        if p.exists():
+            return jsonutil.load_dict(p)
+    loose = inst.app / "Contents" / "Resources" / "zh-Hans.json"
+    if loose.exists():
+        return jsonutil.load_dict(loose)
+    # 3.x / 非 asar 布局没有 app.asar，asar.read_entry_file 会抛
+    # FileNotFoundError；这里必须返回空字典而不是让安装中途崩掉。
+    if not inst.asar().is_file():
+        return {}
+    data = asar.read_entry_file(inst.asar(), "resources/i18n/zh-Hans.json")
+    return json.loads(data.decode("utf-8")) if data else {}
+
+
 def status(verbose: bool = True) -> dict:
     inst = discover.detect()
     patched = discover.is_patched(inst)
@@ -105,7 +124,8 @@ def status(verbose: bool = True) -> dict:
         en_d = current_desktop_en(inst)
         if en_d:
             _, st_d, _ = merger.merge(
-                en_d, jsonutil.load_dict(_pack_dir() / "desktop.json")
+                en_d, jsonutil.load_dict(_pack_dir() / "desktop.json"),
+                official=official_desktop(inst),
             )
             desktop_gap = (st_d.total - st_d.counts.get("english", 0), st_d.total)
     except Exception:
@@ -140,14 +160,14 @@ def status(verbose: bool = True) -> dict:
         print(f"词表版本       : {version or '未记录'}")
         if frontend_gap:
             a, bb = frontend_gap
-            print(f"主界面覆盖率   : {a}/{bb} ({a / bb * 100:.1f}%)")
+            print(f"主界面可达成覆盖率: {a}/{bb} ({a / bb * 100:.1f}%)")
         if desktop_gap:
             a, bb = desktop_gap
-            print(f"桌面层覆盖率   : {a}/{bb} ({a / bb * 100:.1f}%)")
+            print(f"桌面层可达成覆盖率: {a}/{bb} ({a / bb * 100:.1f}%)")
         st = info["shell"]
         if st["locale_file"]:
             reg = "已注册" if st["registered"] else "未注册（配置重置后会退回英文）"
-            print(f"桌面壳层       : {st['chinese']} 条中文，语言白名单{reg}")
+            print(f"桌面壳层实际安装: {st['chinese']} 条中文，语言白名单{reg}")
         else:
             print("桌面壳层       : 未汉化（未写入语言文件）")
         print(f"原生字符串     : {', '.join(info['native_strings']) or '未安装'}")
